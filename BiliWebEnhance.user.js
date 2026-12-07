@@ -2,7 +2,7 @@
 // @name         B站网页增强 · 评论/推荐折叠开关 / 时间轴评论树 / IP属地 / 阿瓦隆检测
 // @namespace    https://github.com/ShiauPa46/BiliWebEnhance
 // @version      1.0.0
-// @description  支持视频、番剧、影视页！保持原版布局不变，一键隐藏/显示评论区和相关推荐（默认关闭，不误藏分P/选集，网页全屏自动隐藏悬浮栏）；集成对齐原生的可折叠时间轴评论树（含点赞/点踩、字间距与字体切换）、评论区与用户主页IP属地展示、阿瓦隆吞评自动检测。
+// @description  一键隐藏/显示评论区和相关推荐（默认关闭，不误藏分P/选集，网页全屏自动隐藏悬浮栏）；集成对齐原生的可折叠时间轴评论树、字间距与字体切换、评论区与用户主页IP属地展示、阿瓦隆吞评自动检测。支持视频、番剧、影视页！
 // @author       ShiauPa46
 // @license      MIT
 // @homepageURL  https://github.com/ShiauPa46/BiliWebEnhance
