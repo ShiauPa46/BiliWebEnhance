@@ -35,6 +35,6 @@
 ## 安装与使用
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey / ScriptCat）。
-2. 新建脚本，粘贴 [`BiliWebEnhance.user.js`](./BiliWebEnhance.user.js) 全部内容并保存。
+2. 点击 [一键安装 `BiliWebEnhance.user.js`](https://raw.githubusercontent.com/ShiauPa46/BiliWebEnhance/main/BiliWebEnhance.user.js)（支持后续自动检查更新），或手动新建脚本粘贴 [`BiliWebEnhance.user.js`](./BiliWebEnhance.user.js) 全部内容并保存。
 3. 打开任意 B 站视频、番剧或影视播放页即可使用原位横条、右下角悬浮胶囊或快捷键 `Alt+C` / `Alt+R` 开关评论区与相关推荐。
 4. **启用用户主页 IP 属地**：打开任意 `space.bilibili.com/<UID>` 主页，点击用户名旁的 **「IP属地：点击扫码授权」**（或在油猴菜单点击 **「👤 主页IP：扫码授权」**），允许访问 `app.bilibili.com` 与 `passport.bilibili.com` 后使用哔哩哔哩 App 扫码确认即可。
