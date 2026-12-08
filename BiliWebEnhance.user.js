@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站网页增强 · 评论/推荐折叠开关 / 时间轴评论树 / IP属地 / 阿瓦隆检测
 // @namespace    https://github.com/ShiauPa46/BiliWebEnhance
-// @version      1.0.0
-// @description  一键隐藏/显示评论区和相关推荐（默认关闭，不误藏分P/选集，网页全屏自动隐藏悬浮栏）；集成对齐原生的可折叠时间轴评论树、字间距与字体切换、评论区与用户主页IP属地展示、阿瓦隆吞评自动检测。支持视频、番剧、影视页！
+// @version      1.1.0
+// @description  一键隐藏/显示评论区和相关推荐；集成对齐原生的可折叠时间轴评论树（分批展开回复、字间距与字体切换）、评论区与用户主页IP属地展示、阿瓦隆吞评自动检测。支持视频、番剧、影视页！
 // @author       ShiauPa46
 // @license      MIT
 // @homepageURL  https://github.com/ShiauPa46/BiliWebEnhance
@@ -33,7 +33,7 @@
 (function () {
   'use strict';
 
-  const VER = '1.0.0';
+  const VER = '1.1.0';
   const PW = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
   const LOG_PREFIX = '[BiliWebEnhance]';
 
@@ -45,17 +45,18 @@
    * 0. 配置与持久化存储
    * ========================================================================== */
   const DEFAULTS = {
-    rememberToggles: false,   // 默认关闭：每次打开视频页，评论区与视频推荐均默认隐藏
-    lastCommentsOpen: false,  // 仅在 rememberToggles=true 时生效
-    lastRecommendOpen: false, // 仅在 rememberToggles=true 时生效
+    rememberToggles: false,   // 默认关闭：每次打开视频/番剧/影视页，评论区与相关推荐均默认显示
+    lastCommentsOpen: true,   // 仅在 rememberToggles=true 时生效
+    lastRecommendOpen: true,  // 仅在 rememberToggles=true 时生效
     commentView: 'tree',          // 'tree' | 'native'
     commentFont: 'bili',          // 'bili'(B站默认,默认) | 'browser'(浏览器设置) | 'system'(跟随系统默认)
     commentLetterSpacing: '0.8px',// 评论区字间距：'0px' | '0.4px' | '0.8px'(默认) | '1.2px'
-    enableHideControls: true,     // 视频/番剧/影视页评论区与推荐默认隐藏与开关功能
+    enableHideControls: true,     // 视频/番剧/影视页评论区与推荐折叠开关功能
     enableCommentIp: true,    // 评论区 IP 属地显示
     enableAvalon: true,       // 阿瓦隆吞评检测
     enableSpaceIp: true,      // 用户主页 IP 属地显示
-    autoExpandMax: 5,         // 树状评论自动展开的小楼回复数上限
+    autoExpandMax: 3,         // 树状评论自动展开的小楼回复数上限（0 表示不自动展开）
+    replyBatchSize: 10,       // 点击展开回复时每次加载条数（避免一次展开过多）
     showFab: true,            // 右下角快捷悬浮胶囊
   };
 
@@ -105,14 +106,16 @@
   }
 
   function fmtTime(ts) {
-    const now = Date.now() / 1000;
-    const d = now - ts;
-    if (d < 60) return '刚刚';
-    if (d < 3600) return Math.floor(d / 60) + '分钟前';
-    if (d < 86400) return Math.floor(d / 3600) + '小时前';
-    if (d < 86400 * 30) return Math.floor(d / 86400) + '天前';
-    const t = new Date(ts * 1000);
-    return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+    const n = Number(ts) || 0;
+    if (n <= 0) return '';
+    const t = new Date(n * 1000);
+    const Y = t.getFullYear();
+    const M = String(t.getMonth() + 1).padStart(2, '0');
+    const D = String(t.getDate()).padStart(2, '0');
+    const h = String(t.getHours()).padStart(2, '0');
+    const m = String(t.getMinutes()).padStart(2, '0');
+    const s = String(t.getSeconds()).padStart(2, '0');
+    return `${Y}-${M}-${D} ${h}:${m}:${s}`;
   }
 
   function getCookie(name) {
@@ -669,19 +672,27 @@
    * 4. 提前注入：原生评论 IP 注入 + 阿瓦隆拦截 (document-start，零 DOM 侵入)
    * ========================================================================== */
 
-  /* 4.1 原生评论区 IP 属地注入 (现代化改造自 448434 / BiliReveal Lit hook) */
+  /* 4.1 原生评论区准确时间 + IP 属地注入 (现代化改造自 448434 / BiliReveal Lit hook) */
   (function installNativeCommentIpHook() {
-    if (!getCfg('enableCommentIp')) return;
-
     function updateActionButtonsIp(elInstance) {
       try {
-        if (!getCfg('enableCommentIp')) return;
         const sr = elInstance && elInstance.shadowRoot;
         if (!sr) return;
         const pubDateEl = sr.querySelector('#pubdate');
         if (!pubDateEl) return;
 
+        // 准确时间展示（YYYY-MM-DD HH:mm:ss）
+        const ctime = elInstance.data && elInstance.data.ctime;
+        if (ctime) {
+          const exact = fmtTime(ctime);
+          if (exact && pubDateEl.textContent !== exact) pubDateEl.textContent = exact;
+        }
+
         let locEl = sr.querySelector('#bwe-ip-loc');
+        if (!getCfg('enableCommentIp')) {
+          if (locEl) locEl.remove();
+          return;
+        }
         const locStr = extractIpLocation(elInstance.data, true);
         if (!locStr) {
           if (locEl) locEl.remove();
@@ -1105,7 +1116,7 @@ html.bwe-page-active:not(.bwe-recommend-open) .plp-r [class*="RecommendSkeleton_
   background: #00b8f5;
 }
 
-/* 右侧推荐原位折叠提示条（紧贴弹幕列表 #danmukuBox 下方，随右侧栏一起正常滚动） */
+/* 右侧推荐原位折叠提示条（位于集数/选集下方、相关推荐上方，随右侧栏一起正常滚动） */
 #bwe-rec-bar {
   position: relative;
   z-index: 3;
@@ -1329,6 +1340,15 @@ html[data-bwe-font="bili"] #bwe-tl-root textarea {
   font-size: 12px; line-height: 1.5; cursor: pointer; user-select: none;
 }
 .tl-folded:hover { background: #00b8f5; }
+.tl-folded.ghost {
+  background: var(--tl-pill); color: var(--tl-fg2);
+}
+.tl-folded.ghost:hover {
+  background: var(--tl-hover); color: var(--tl-blue);
+}
+.tl-subbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
 .tl-children { position: relative; }
 .tl-hidden { display: none !important; }
 .tl-state { padding: 18px 0; color: var(--tl-fg2); font-size: 13px; text-align: center; }
@@ -1339,15 +1359,71 @@ html[data-bwe-font="bili"] #bwe-tl-root textarea {
 }
 .tl-more:hover { background: var(--tl-hover); color: var(--tl-blue); }
 
-.tl-editor { margin-top: 8px; }
+.tl-editor { margin-top: 8px; position: relative; }
 .tl-editor textarea {
   width: 100%; min-height: 62px; padding: 8px 10px;
   border: 1px solid var(--tl-line); border-radius: 6px;
   background: var(--tl-bg); color: var(--tl-fg); font-size: 13.5px;
   resize: vertical; outline: none; font-family: inherit;
+  box-sizing: border-box;
 }
 .tl-editor textarea:focus { border-color: var(--tl-blue); }
-.tl-editor-bar { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+.tl-editor-bar {
+  display: flex; gap: 8px; align-items: center; justify-content: space-between;
+  margin-top: 6px;
+}
+.tl-editor-left, .tl-editor-right {
+  display: inline-flex; align-items: center; gap: 8px;
+}
+.tl-emote-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 10px; border-radius: 6px; border: 1px solid var(--tl-line);
+  background: var(--tl-bg); color: var(--tl-fg2); font-size: 12.5px;
+  cursor: pointer; user-select: none; transition: all .15s;
+}
+.tl-emote-btn:hover, .tl-emote-btn.active {
+  border-color: var(--tl-blue); color: var(--tl-blue);
+}
+.tl-emote-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.tl-emote-panel {
+  margin-top: 8px; border: 1px solid var(--tl-line); border-radius: 8px;
+  background: var(--tl-bg); box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
+  overflow: hidden; max-width: 400px;
+}
+.tl-emote-grid {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px;
+  max-height: 210px; overflow-y: auto; align-content: flex-start;
+}
+.tl-emote-item {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 34px; height: 34px; padding: 3px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--tl-fg); cursor: pointer;
+  transition: background .12s;
+}
+.tl-emote-item:hover { background: var(--tl-pill); }
+.tl-emote-item img { width: 26px; height: 26px; object-fit: contain; display: block; pointer-events: none; }
+.tl-emote-item.lg { width: 56px; height: 56px; }
+.tl-emote-item.lg img { width: 46px; height: 46px; }
+.tl-emote-item.txt {
+  width: auto; height: auto; padding: 4px 8px; font-size: 12.5px; line-height: 1.4;
+  white-space: nowrap;
+}
+.tl-emote-tabs {
+  display: flex; align-items: center; gap: 2px; padding: 4px 6px;
+  border-top: 1px solid var(--tl-line); background: var(--tl-hover);
+  overflow-x: auto; scrollbar-width: thin;
+}
+.tl-emote-tab {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 34px; height: 30px; padding: 0 6px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--tl-fg2); font-size: 12px; cursor: pointer;
+}
+.tl-emote-tab:hover { background: var(--tl-pill); color: var(--tl-fg); }
+.tl-emote-tab.active { background: var(--tl-bg); color: var(--tl-blue); box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
+.tl-emote-tab img { width: 20px; height: 20px; object-fit: contain; display: block; }
+.tl-emote-state {
+  width: 100%; padding: 20px 8px; text-align: center; font-size: 12.5px; color: var(--tl-fg2);
+}
 .tl-btn {
   padding: 5px 15px; border-radius: 6px; border: 1px solid var(--tl-line);
   background: var(--tl-bg); color: var(--tl-fg2); font-size: 13px; cursor: pointer;
@@ -1514,7 +1590,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     } catch (_) {}
   }
 
-  // document-start 立即应用防闪烁标记、默认字体与字间距（视频/番剧/影视页，原位隐藏）
+  // document-start 立即应用默认显示/隐藏标记、字体与字间距（视频/番剧/影视页，原位折叠）
   document.documentElement.dataset.bweFont = COMMENT_FONTS[getCfg('commentFont')] ? getCfg('commentFont') : 'bili';
   document.documentElement.style.setProperty(
     '--bwe-comment-ls',
@@ -1522,10 +1598,10 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
   );
   if (isMediaPlayPageUrl() && getCfg('enableHideControls')) {
     document.documentElement.classList.add('bwe-page-active');
-    if (getCfg('rememberToggles')) {
-      if (getCfg('lastCommentsOpen')) document.documentElement.classList.add('bwe-comments-open');
-      if (getCfg('lastRecommendOpen')) document.documentElement.classList.add('bwe-recommend-open');
-    }
+    const initCommentsOpen = getCfg('rememberToggles') ? !!getCfg('lastCommentsOpen') : true;
+    const initRecommendOpen = getCfg('rememberToggles') ? !!getCfg('lastRecommendOpen') : true;
+    if (initCommentsOpen) document.documentElement.classList.add('bwe-comments-open');
+    if (initRecommendOpen) document.documentElement.classList.add('bwe-recommend-open');
   }
   injectStyleTag('bwe-global-style', GLOBAL_CSS);
 
@@ -1536,8 +1612,6 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     const SORT_HOT = 2;
     const SORT_TIME = 0;
     const CONF = {
-      replyPageSize: 20,
-      maxReplyPages: 8,
       fetchConcurrency: 3,
       baseLeft: 20,        // 与原生 bili-comments 头像左边距 20px 完全对齐
       rootAvatar: 40,      // 根评论头像 40px（+20px间距 = 80px 正文起点，对齐原生评论）
@@ -1999,17 +2073,184 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       }
     }
 
+    let emotePkgCache = null;
+    let emotePkgPromise = null;
+
+    async function loadEmotePackages() {
+      if (emotePkgCache && emotePkgCache.length) return emotePkgCache;
+      if (emotePkgPromise) return emotePkgPromise;
+      emotePkgPromise = (async () => {
+        const normalize = (pkgs) => (pkgs || [])
+          .filter((p) => p && Array.isArray(p.emote) && p.emote.length)
+          .map((p) => ({
+            id: p.id,
+            text: p.text || '表情',
+            type: p.type,
+            url: String(p.url || '').replace(/^http:/, 'https:'),
+            emote: p.emote.map((e) => ({
+              text: e.text || '',
+              url: String(e.url || '').replace(/^http:/, 'https:'),
+              type: e.type,
+              size: (e.meta && e.meta.size) || 1,
+            })).filter((e) => e.text),
+          }));
+
+        try {
+          const d = await biliApi('GET', '/x/emote/user/panel/web', { business: 'reply' });
+          const pkgs = normalize(d && d.packages);
+          if (pkgs.length) { emotePkgCache = pkgs; return pkgs; }
+        } catch (_) {}
+
+        try {
+          const d2 = await biliApi('GET', '/x/emote/package', { business: 'reply', ids: '1,2,4' });
+          const pkgs2 = normalize(d2 && d2.packages);
+          if (pkgs2.length) { emotePkgCache = pkgs2; return pkgs2; }
+        } catch (_) {}
+
+        emotePkgCache = [{
+          id: 0,
+          text: '常用',
+          type: 4,
+          url: '',
+          emote: ['[doge]', '[滑稽]', '[笑哭]', '[捂脸]', '[吃瓜]', '[妙啊]', '[支持]', '[点赞]', '[热词系列_知识增加]', '( ゜- ゜)つロ', '(・∀・)', '(｀・ω・´)'].map((t) => ({
+            text: t, url: '', type: 4, size: 1,
+          })),
+        }];
+        return emotePkgCache;
+      })().finally(() => { emotePkgPromise = null; });
+      return emotePkgPromise;
+    }
+
+    function insertAtCursor(ta, text) {
+      const start = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
+      const end = ta.selectionEnd != null ? ta.selectionEnd : ta.value.length;
+      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+      const pos = start + text.length;
+      ta.focus();
+      try { ta.setSelectionRange(pos, pos); } catch (_) {}
+    }
+
     function openInlineEditor(host, reply) {
       const old = host.querySelector('.tl-editor');
-      if (old) { old.remove(); return; }
+      if (old) {
+        if (typeof old._bweCleanup === 'function') old._bweCleanup();
+        old.remove();
+        schedulePaint();
+        return;
+      }
       const box = el('div', 'tl-editor');
       const ta = el('textarea');
-      ta.placeholder = '回复 @' + ((reply.member && reply.member.uname) || '') + '：';
+      ta.placeholder = '回复 @' + ((reply.member && reply.member.uname) || '') + '：（Ctrl+Enter 发送）';
       const bar = el('div', 'tl-editor-bar');
+      const left = el('div', 'tl-editor-left');
+      const right = el('div', 'tl-editor-right');
+
+      const emoteBtn = el('button', 'tl-emote-btn',
+        '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M8.5 14.5c1 1.6 2.3 2.3 3.5 2.3s2.5-.7 3.5-2.3" stroke-linecap="round"/><circle cx="9" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1" fill="currentColor" stroke="none"/></svg><span>表情</span>');
+      emoteBtn.type = 'button';
+      emoteBtn.title = '插入表情';
+
       const cancel = el('button', 'tl-btn', '取消');
+      cancel.type = 'button';
       const send = el('button', 'tl-btn primary', '发布');
-      cancel.onclick = () => box.remove();
-      send.onclick = async () => {
+      send.type = 'button';
+
+      let panel = null;
+      let activePkgIdx = 0;
+
+      const closePanel = () => {
+        if (panel) {
+          panel.remove();
+          panel = null;
+        }
+        emoteBtn.classList.remove('active');
+        schedulePaint();
+      };
+
+      const onDocClick = (e) => {
+        if (!box.isConnected) {
+          document.removeEventListener('click', onDocClick, true);
+          return;
+        }
+        if (panel && !panel.contains(e.target) && !emoteBtn.contains(e.target)) {
+          closePanel();
+        }
+      };
+      document.addEventListener('click', onDocClick, true);
+
+      const cleanup = () => {
+        document.removeEventListener('click', onDocClick, true);
+      };
+      box._bweCleanup = cleanup;
+
+      const renderPanelPackages = (pkgs) => {
+        if (!panel || !panel.isConnected) return;
+        panel.innerHTML = '';
+        if (activePkgIdx >= pkgs.length) activePkgIdx = 0;
+        const curPkg = pkgs[activePkgIdx];
+
+        const grid = el('div', 'tl-emote-grid');
+        (curPkg.emote || []).forEach((em) => {
+          const isText = em.type === 4 || !em.url || !/^https?:\/\//.test(em.url);
+          const item = el('button', 'tl-emote-item' + (isText ? ' txt' : (em.size === 2 ? ' lg' : '')));
+          item.type = 'button';
+          item.title = em.text;
+          if (isText) {
+            item.textContent = em.text;
+          } else {
+            const img = el('img');
+            img.src = em.url + (em.size === 2 ? '@100w_100h.webp' : '@64w_64h.webp');
+            img.alt = em.text;
+            img.loading = 'lazy';
+            item.appendChild(img);
+          }
+          item.onclick = (ev) => {
+            ev.stopPropagation();
+            insertAtCursor(ta, em.text);
+          };
+          grid.appendChild(item);
+        });
+        panel.appendChild(grid);
+
+        if (pkgs.length > 1) {
+          const tabs = el('div', 'tl-emote-tabs');
+          pkgs.forEach((p, idx) => {
+            const tab = el('button', 'tl-emote-tab' + (idx === activePkgIdx ? ' active' : ''));
+            tab.type = 'button';
+            tab.title = p.text;
+            if (p.url && /^https?:\/\//.test(p.url)) {
+              const img = el('img');
+              img.src = p.url + '@48w_48h.webp';
+              img.alt = p.text;
+              tab.appendChild(img);
+            } else {
+              tab.textContent = p.text.slice(0, 4);
+            }
+            tab.onclick = (ev) => {
+              ev.stopPropagation();
+              activePkgIdx = idx;
+              renderPanelPackages(pkgs);
+            };
+            tabs.appendChild(tab);
+          });
+          panel.appendChild(tabs);
+        }
+        schedulePaint();
+      };
+
+      emoteBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (panel) { closePanel(); return; }
+        emoteBtn.classList.add('active');
+        panel = el('div', 'tl-emote-panel');
+        panel.innerHTML = '<div class="tl-emote-state">正在加载表情…</div>';
+        box.appendChild(panel);
+        schedulePaint();
+        const pkgs = await loadEmotePackages();
+        renderPanelPackages(pkgs);
+      };
+
+      const doSubmit = async () => {
         const msg = ta.value.trim();
         if (!msg) return;
         const csrf = getCookie('bili_jct');
@@ -2023,7 +2264,9 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           }, { rawJson: true });
           if (resJson.code !== 0) throw new Error((resJson.message || '发布失败') + '(' + resJson.code + ')');
           toast('回复已发送，正在进行阿瓦隆检测…');
+          cleanup();
           box.remove();
+          schedulePaint();
           Avalon.inspectReplyAdd(resJson, State.oid, State.type);
         } catch (e) {
           toast(e.message, 'error');
@@ -2031,10 +2274,23 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           send.disabled = false;
         }
       };
-      bar.append(cancel, send);
+
+      cancel.onclick = () => { cleanup(); box.remove(); schedulePaint(); };
+      send.onclick = doSubmit;
+      ta.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          doSubmit();
+        }
+      });
+
+      left.appendChild(emoteBtn);
+      right.append(cancel, send);
+      bar.append(left, right);
       box.append(ta, bar);
       host.appendChild(box);
       ta.focus();
+      schedulePaint();
     }
 
     function countDesc(node) {
@@ -2264,30 +2520,18 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       return wrap;
     }
 
-    async function fetchSubReplies(rootRpid) {
-      const out = [];
-      const seen = new Set();
-      for (let pn = 1; pn <= CONF.maxReplyPages; pn++) {
-        const d = await biliApi('GET', '/x/v2/reply/reply', {
-          type: State.type, oid: State.oid, root: rootRpid,
-          pn, ps: CONF.replyPageSize, sort: 2,
-        });
-        const arr = ((d && d.replies) || []).filter((x) => {
-          const k = String(x.rpid);
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        });
-        if (!arr.length) break;
-        out.push(...arr);
-        const page = (d && d.page) || {};
-        if (arr.length < CONF.replyPageSize) break;
-        if (page.acount && out.length >= page.acount) break;
-      }
-      return out;
+    async function fetchSubReplyPage(rootRpid, pn, ps) {
+      const d = await biliApi('GET', '/x/v2/reply/reply', {
+        type: State.type, oid: State.oid, root: rootRpid,
+        pn, ps, sort: 2,
+      });
+      const rawArr = (d && d.replies) || [];
+      const page = (d && d.page) || {};
+      const serverCount = Number(page.count || page.acount || 0);
+      return { rawArr, serverCount };
     }
 
-    function renderThread(rootReply, isFirst) {
+    function renderThread(rootReply) {
       const thread = el('div', 'tl-thread');
       const total = rootReply.rcount || 0;
       const node = { reply: rootReply, children: [], depth: 0, key: String(rootReply.rpid) };
@@ -2295,64 +2539,129 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       thread.appendChild(wrap);
       if (total <= 0) return thread;
 
+      const batchSize = Math.max(3, Math.min(30, Number(getCfg('replyBatchSize')) || 10));
       const pillPad = CONF.baseLeft + CONF.rootAvatar + 20; // 80px，与根评论正文左边缘对齐
-      const bar = el('div');
+
+      const bar = el('div', 'tl-subbar');
       bar.style.cssText = `padding-left:${pillPad}px;margin:0 0 8px;`;
       const btn = el('span', 'tl-folded', '▸ 展开 ' + fmtNum(total) + ' 条回复');
       bar.appendChild(btn);
       wrap.appendChild(bar);
 
-      const bar2 = el('div');
+      const bar2 = el('div', 'tl-subbar');
       bar2.style.cssText = `padding-left:${pillPad}px;margin:2px 0 8px;display:none;`;
-      const btn2 = el('span', 'tl-folded', '▴ 收起回复');
-      bar2.appendChild(btn2);
+      const moreBtn = el('span', 'tl-folded');
+      const btn2 = el('span', 'tl-folded ghost', '▴ 收起回复');
+      bar2.append(moreBtn, btn2);
 
-      const load = async () => {
-        if (btn.dataset.busy === '1') return;
-        btn.dataset.busy = '1';
-        btn.textContent = '加载中…';
-        try {
-          const all = await runSlot(() => fetchSubReplies(rootReply.rpid));
-          if (!all.length) { bar.remove(); return; }
-          const tree = buildTree(all, rootReply.rpid);
-          const bump = (n) => { n.depth += 1; n.children.forEach(bump); };
-          tree.forEach(bump);
-          node.children = tree;
+      const loaded = [];
+      const seen = new Set();
+      let nextPn = 1;
+      let serverTotal = total;
+      let hasMore = true;
+      let loadedOnce = false;
+      let busy = false;
+      let box = null;
+      let ui = null;
 
-          const box = el('div', 'tl-children');
-          tree.forEach((n) => box.appendChild(renderNode(n, { isRoot: false })));
+      const updateLabels = (collapsed) => {
+        const displayTotal = Math.max(serverTotal, loaded.length);
+        const remain = Math.max(0, displayTotal - loaded.length);
+        if (collapsed) {
+          btn.textContent = loaded.length
+            ? `▸ 展开回复（已加载 ${fmtNum(loaded.length)} / 共 ${fmtNum(displayTotal)} 条）`
+            : `▸ 展开 ${fmtNum(displayTotal)} 条回复`;
+          bar.style.display = '';
+          bar2.style.display = 'none';
+        } else {
+          bar.style.display = 'none';
+          bar2.style.display = '';
+          if (hasMore) {
+            const nextStep = remain > 0 ? Math.min(batchSize, remain) : batchSize;
+            moreBtn.style.display = '';
+            moreBtn.textContent = remain > 0
+              ? `▸ 继续展开 ${nextStep} 条（已显示 ${fmtNum(loaded.length)} / ${fmtNum(displayTotal)}）`
+              : `▸ 继续展开更多回复（已显示 ${fmtNum(loaded.length)} 条）`;
+          } else {
+            moreBtn.style.display = 'none';
+          }
+          btn2.textContent = `▴ 收起回复（${fmtNum(loaded.length)}）`;
+        }
+      };
+
+      const renderLoadedTree = () => {
+        const tree = buildTree(loaded, rootReply.rpid);
+        const bump = (n) => { n.depth += 1; n.children.forEach(bump); };
+        tree.forEach(bump);
+        node.children = tree;
+
+        if (!box) {
+          box = el('div', 'tl-children');
           bar.after(box);
           box.after(bar2);
+        } else {
+          box.innerHTML = '';
+        }
+        tree.forEach((n) => box.appendChild(renderNode(n, { isRoot: false })));
+        ui = attachParentUI(node, wrap);
+        wrap._bweSync = (collapsed) => updateLabels(collapsed);
+        btn.onclick = () => toggleFold(node, ui.btn, wrap);
+        btn2.onclick = () => toggleFold(node, ui.btn, wrap);
+      };
 
-          const ui = attachParentUI(node, wrap);
-          wrap._bweSync = (collapsed) => {
-            const label = fmtNum(all.length) + ' 条回复';
-            btn.textContent = '▸ 展开 ' + label;
-            btn2.textContent = '▴ 收起 ' + label;
-            bar.style.display = collapsed ? '' : 'none';
-            bar2.style.display = collapsed ? 'none' : '';
-          };
-          btn.onclick = () => toggleFold(node, ui.btn, wrap);
-          btn2.onclick = () => toggleFold(node, ui.btn, wrap);
-          wrap._bweSync(false);
-          if (State.collapsed.has(node.key)) toggleFold(node, ui.btn, wrap);
+      const loadNextBatch = async (triggerBtn) => {
+        if (busy) return;
+        busy = true;
+        const target = triggerBtn || (loadedOnce ? moreBtn : btn);
+        target.textContent = '加载中…';
+        try {
+          const { rawArr, serverCount } = await runSlot(() => fetchSubReplyPage(rootReply.rpid, nextPn, batchSize));
+          if (serverCount > 0) serverTotal = Math.max(serverTotal, serverCount);
+          const fresh = [];
+          rawArr.forEach((x) => {
+            const k = String(x.rpid);
+            if (!seen.has(k)) {
+              seen.add(k);
+              fresh.push(x);
+            }
+          });
+          if (fresh.length) loaded.push(...fresh);
+          nextPn += 1;
+          hasMore = rawArr.length >= batchSize && ((nextPn - 1) * batchSize < serverTotal);
+
+          if (!loaded.length) {
+            bar.remove();
+            busy = false;
+            return;
+          }
+
+          loadedOnce = true;
+          renderLoadedTree();
+          if (State.collapsed.has(node.key) && box && !box.classList.contains('tl-hidden')) {
+            toggleFold(node, ui.btn, wrap);
+          } else {
+            updateLabels(box ? box.classList.contains('tl-hidden') : false);
+          }
           schedulePaint();
           setTimeout(schedulePaint, 280);
         } catch (e) {
-          btn.dataset.busy = '';
-          btn.textContent = '加载失败：' + e.message + '（点击重试）';
-          btn.onclick = load;
+          target.textContent = '加载失败：' + e.message + '（点击重试）';
+        } finally {
+          busy = false;
         }
       };
-      btn.onclick = load;
 
-      const autoExpandMax = Number(getCfg('autoExpandMax')) || 5;
-      if (isFirst || (total > 0 && total <= autoExpandMax)) {
-        load();
+      btn.onclick = () => loadNextBatch(btn);
+      moreBtn.onclick = () => loadNextBatch(moreBtn);
+
+      const rawAuto = getCfg('autoExpandMax');
+      const autoExpandMax = rawAuto === 0 || rawAuto === '0' ? 0 : (Number(rawAuto) || 3);
+      if (autoExpandMax > 0 && total > 0 && total <= autoExpandMax) {
+        loadNextBatch(btn);
       } else {
         attachPreloadNode(wrap, total, () => {
           State.collapsed.delete(node.key);
-          load();
+          loadNextBatch(btn);
         });
       }
       return thread;
@@ -2501,7 +2810,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           emptyStreak = 0;
         }
         State.roots.slice(before).forEach((r, i) => {
-          listEl.insertBefore(renderThread(r, i < 1), btn);
+          listEl.insertBefore(renderThread(r), btn);
         });
         updateCountUI();
         schedulePaint();
@@ -2546,7 +2855,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       if (!State.roots.length) {
         listEl.innerHTML = '<div class="tl-state">暂无评论</div>';
       } else {
-        State.roots.forEach((r, i) => listEl.appendChild(renderThread(r, i < 2)));
+        State.roots.forEach((r) => listEl.appendChild(renderThread(r)));
       }
       updateCountUI();
       renderMoreBtn();
@@ -2743,7 +3052,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       State.count = (State.count || 0) + 1;
       const emptyState = listEl.querySelector('.tl-state:not(.tl-end)');
       if (emptyState) emptyState.remove();
-      listEl.insertBefore(renderThread(reply, true), listEl.firstChild);
+      listEl.insertBefore(renderThread(reply), listEl.firstChild);
       updateCountUI();
       schedulePaint();
     }
@@ -2768,8 +3077,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
    * 7. 原位显示/隐藏开关控制器（零 DOM 搬移，不影响任何原站按钮点击）
    * ========================================================================== */
   const PageToggles = (function () {
-    let commentsOpen = false;
-    let recommendOpen = false;
+    let commentsOpen = true;
+    let recommendOpen = true;
     let mountTimer = null;
 
     function initStates() {
@@ -2777,8 +3086,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         commentsOpen = !!getCfg('lastCommentsOpen');
         recommendOpen = !!getCfg('lastRecommendOpen');
       } else {
-        commentsOpen = false;
-        recommendOpen = false;
+        commentsOpen = true;
+        recommendOpen = true;
       }
       applyHtmlClasses();
     }
@@ -2807,12 +3116,12 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       bar.id = 'bwe-comment-bar';
       bar.innerHTML = `
         <div class="bwe-bar-left">
-          <span id="bwe-cbar-title">💬 评论区已隐藏</span>
+          <span id="bwe-cbar-title">💬 评论区已展开</span>
           <span class="bwe-bar-sub">快捷键 Alt+C</span>
         </div>
         <div class="bwe-bar-actions">
-          <button class="bwe-pill-btn primary" id="bwe-cbar-toggle" type="button">展开评论区</button>
-          <button class="bwe-pill-btn" id="bwe-cbar-view" type="button">🌲 树状视图</button>
+          <button class="bwe-pill-btn" id="bwe-cbar-toggle" type="button">收起评论区</button>
+          <button class="bwe-pill-btn" id="bwe-cbar-view" type="button">🌲 当前：评论树</button>
           <button class="bwe-pill-btn" id="bwe-cbar-set" type="button">⚙ 设置</button>
         </div>
       `;
@@ -2826,44 +3135,95 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       return true;
     }
 
-    /* 7.2 在弹幕列表 #danmukuBox 下方吸附挂载推荐开关条（随右侧栏正常滚动，展开弹幕列表不会被遮挡） */
-    function ensureRecBar() {
-      if (!isMediaPlayPageUrl() || !getCfg('enableHideControls')) return false;
-      if (!isAppHydrated()) return false;
-      let bar = document.getElementById('bwe-rec-bar');
-      if (bar && bar.isConnected) { syncUI(); return true; }
+    /* 7.2 在集数/选集下方（无集数时位于相关推荐上方）吸附挂载推荐开关条 */
+    function findRecBarPlacement() {
+      const epSelectors = [
+        '.right-container-inner .video-pod',
+        '.right-container .video-pod',
+        '.right-container #multi_page',
+        '.right-container .video-sections-v1',
+        '.right-container .base-video-sections-v1',
+        '.right-container .action-list-container',
+        '.plp-r [class*="PaginatedEpList_root"]',
+        '.plp-r [class*="epList_root"]',
+        '.plp-r [class*="EpList_root"]',
+        '.plp-r [class*="eplist_ep_list_wrapper"]',
+        '.plp-r [class*="SeasonList_"]',
+        '.cheese-ep-list',
+      ];
+      for (const sel of epSelectors) {
+        const node = document.querySelector(sel);
+        if (node && node.parentNode && (node.offsetHeight > 0 || node.childElementCount > 0)) {
+          return { anchor: node, pos: 'afterend', rank: 3 };
+        }
+      }
+
+      const rcmdAnchor = document.querySelector('.right-container-inner .recommend-list-v1') ||
+        document.querySelector('.rcmd-tab .recommend-list-v1') ||
+        document.querySelector('.recommend-list-v1') ||
+        document.querySelector('.plp-r [class*="recommend_wrap"]') ||
+        document.querySelector('.plp-r [class*="RecommendSkeleton_blockWrap"]');
+      if (rcmdAnchor && rcmdAnchor.parentNode) {
+        return { anchor: rcmdAnchor, pos: 'beforebegin', rank: 2 };
+      }
 
       const danmukuBox = document.getElementById('danmukuBox') ||
         document.querySelector('.danmaku-box, [class*="DanmukuBox_wrap"]');
-      const rcmdAnchor = document.querySelector('.right-container-inner .rcmd-tab') ||
-        document.querySelector('.right-container-inner .recommend-list-v1') ||
-        document.querySelector('.plp-r [class*="recommend_wrap"]');
+      if (danmukuBox && danmukuBox.parentNode) {
+        return { anchor: danmukuBox, pos: 'afterend', rank: 1 };
+      }
+
       const rightInner = document.querySelector('.video-container-v1 .right-container-inner') ||
         document.querySelector('.plp-r') ||
         document.querySelector('.video-container-v1 .right-container') ||
         document.querySelector('.plp-r-wrap');
-      if (!danmukuBox && !rcmdAnchor && !rightInner) return false;
+      if (rightInner) {
+        return { anchor: rightInner, pos: 'append', rank: 0 };
+      }
+      return null;
+    }
 
-      bar = el('div');
-      bar.id = 'bwe-rec-bar';
-      bar.innerHTML = `
-        <span id="bwe-rbar-title">📺 相关推荐已隐藏 (Alt+R)</span>
-        <button class="bwe-pill-btn" id="bwe-rbar-toggle" type="button">展开推荐</button>
-      `;
-      bar.querySelector('#bwe-rbar-toggle').addEventListener('click', (e) => {
-        e.stopPropagation();
-        setRecommendOpen(!recommendOpen);
-      });
+    function isBarAtPlacement(bar, place) {
+      if (!bar || !bar.isConnected || !place) return false;
+      if (place.pos === 'afterend') return bar.previousElementSibling === place.anchor;
+      if (place.pos === 'beforebegin') return bar.nextElementSibling === place.anchor;
+      return bar.parentNode === place.anchor;
+    }
 
-      if (danmukuBox && danmukuBox.parentNode) {
-        danmukuBox.insertAdjacentElement('afterend', bar);
-      } else if (rcmdAnchor && rcmdAnchor.parentNode) {
-        rcmdAnchor.insertAdjacentElement('beforebegin', bar);
+    function ensureRecBar() {
+      if (!isMediaPlayPageUrl() || !getCfg('enableHideControls')) return false;
+      if (!isAppHydrated()) return false;
+      const place = findRecBarPlacement();
+      if (!place) return false;
+
+      let bar = document.getElementById('bwe-rec-bar');
+      if (bar && isBarAtPlacement(bar, place)) {
+        syncUI();
+        return place.rank >= 2;
+      }
+
+      if (!bar) {
+        bar = el('div');
+        bar.id = 'bwe-rec-bar';
+        bar.innerHTML = `
+          <span id="bwe-rbar-title">📺 相关推荐已展开 (Alt+R)</span>
+          <button class="bwe-pill-btn" id="bwe-rbar-toggle" type="button">收起推荐</button>
+        `;
+        bar.querySelector('#bwe-rbar-toggle').addEventListener('click', (e) => {
+          e.stopPropagation();
+          setRecommendOpen(!recommendOpen);
+        });
+      }
+
+      if (place.pos === 'afterend') {
+        place.anchor.insertAdjacentElement('afterend', bar);
+      } else if (place.pos === 'beforebegin') {
+        place.anchor.insertAdjacentElement('beforebegin', bar);
       } else {
-        rightInner.appendChild(bar);
+        place.anchor.appendChild(bar);
       }
       syncUI();
-      return true;
+      return place.rank >= 2;
     }
 
     /* 7.3 右下角可拖动悬浮胶囊（挂在 document.body，随时一键开关评论/推荐/视图） */
@@ -2964,8 +3324,10 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       const rbar = document.getElementById('bwe-rec-bar');
       if (rbar) {
         rbar.classList.toggle('bwe-dark', dark);
-        rbar.querySelector('#bwe-rbar-title').textContent = recommendOpen ? '📺 相关推荐已展开' : '📺 相关推荐已隐藏 (Alt+R)';
-        rbar.querySelector('#bwe-rbar-toggle').textContent = recommendOpen ? '收起推荐' : '展开推荐';
+        rbar.querySelector('#bwe-rbar-title').textContent = recommendOpen ? '📺 相关推荐已展开 (Alt+R)' : '📺 相关推荐已隐藏 (Alt+R)';
+        const rtBtn = rbar.querySelector('#bwe-rbar-toggle');
+        rtBtn.textContent = recommendOpen ? '收起推荐' : '展开推荐';
+        rtBtn.classList.toggle('primary', !recommendOpen);
       }
 
       const fab = document.getElementById('bwe-fab');
@@ -3095,7 +3457,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           const cb = document.getElementById('bwe-comment-bar');
           if (!cb || !cb.isConnected) ensureCommentBar();
           const rb = document.getElementById('bwe-rec-bar');
-          if (!rb || !rb.isConnected) ensureRecBar();
+          const place = findRecBarPlacement();
+          if (!rb || !rb.isConnected || (place && !isBarAtPlacement(rb, place))) ensureRecBar();
         }, 1800);
       }
     }
@@ -3112,8 +3475,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
 
     function onNavChanged() {
       if (!getCfg('rememberToggles')) {
-        commentsOpen = false;
-        recommendOpen = false;
+        commentsOpen = true;
+        recommendOpen = true;
         applyHtmlClasses();
       }
       scheduleMountBars();
@@ -3475,16 +3838,34 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         </div>
         <div class="bwe-modal-bd">
           <div class="bwe-set-row">
-            <label>视频/番剧/影视页评论区与推荐默认隐藏（需刷新）</label>
+            <label>视频/番剧/影视页启用评论区与推荐折叠开关（需刷新）</label>
             <input type="checkbox" id="s-hide" ${getCfg('enableHideControls') ? 'checked' : ''}>
           </div>
           <div class="bwe-set-row">
-            <label>记住评论区/推荐开关状态（关=每次默认隐藏）</label>
+            <label>记住评论区/推荐开关状态（关=每次默认显示）</label>
             <input type="checkbox" id="s-remember" ${getCfg('rememberToggles') ? 'checked' : ''}>
           </div>
           <div class="bwe-set-row">
             <label>显示右下角快捷悬浮条</label>
             <input type="checkbox" id="s-fab" ${getCfg('showFab') ? 'checked' : ''}>
+          </div>
+          <div class="bwe-set-row">
+            <label>回复每次展开条数</label>
+            <select id="s-batch">
+              <option value="5" ${Number(getCfg('replyBatchSize')) === 5 ? 'selected' : ''}>5 条</option>
+              <option value="10" ${Number(getCfg('replyBatchSize')) === 10 ? 'selected' : ''}>10 条（默认）</option>
+              <option value="15" ${Number(getCfg('replyBatchSize')) === 15 ? 'selected' : ''}>15 条</option>
+              <option value="20" ${Number(getCfg('replyBatchSize')) === 20 ? 'selected' : ''}>20 条</option>
+            </select>
+          </div>
+          <div class="bwe-set-row">
+            <label>小楼回复自动展开上限</label>
+            <select id="s-autoexp">
+              <option value="0" ${Number(getCfg('autoExpandMax')) === 0 ? 'selected' : ''}>不自动展开 (0)</option>
+              <option value="3" ${Number(getCfg('autoExpandMax')) === 3 ? 'selected' : ''}>≤ 3 条（默认）</option>
+              <option value="5" ${Number(getCfg('autoExpandMax')) === 5 ? 'selected' : ''}>≤ 5 条</option>
+              <option value="10" ${Number(getCfg('autoExpandMax')) === 10 ? 'selected' : ''}>≤ 10 条</option>
+            </select>
           </div>
           <div class="bwe-set-row">
             <label>评论区字体</label>
@@ -3547,6 +3928,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         setCfg('enableHideControls', dlg.querySelector('#s-hide').checked);
         setCfg('rememberToggles', dlg.querySelector('#s-remember').checked);
         setCfg('showFab', dlg.querySelector('#s-fab').checked);
+        setCfg('replyBatchSize', Number(dlg.querySelector('#s-batch').value) || 10);
+        setCfg('autoExpandMax', Number(dlg.querySelector('#s-autoexp').value));
         setCfg('commentFont', fontSel.value);
         setCfg('commentLetterSpacing', lsSel.value);
         setCfg('enableCommentIp', dlg.querySelector('#s-cip').checked);
