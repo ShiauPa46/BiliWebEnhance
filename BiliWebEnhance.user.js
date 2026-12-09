@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站网页增强 · 评论/推荐折叠开关 / 时间轴评论树 / IP属地 / 阿瓦隆检测
 // @namespace    https://github.com/ShiauPa46/BiliWebEnhance
-// @version      1.1.0
-// @description  一键隐藏/显示评论区和相关推荐；集成对齐原生的可折叠时间轴评论树（分批展开回复、字间距与字体切换）、评论区与用户主页IP属地展示、阿瓦隆吞评自动检测。支持视频、番剧、影视页！
+// @version      1.1.1
+// @description  支持视频、番剧、影视页：一键折叠/展开评论区与相关推荐；可折叠时间轴评论树（准确时间、分批展开、表情回复、链接自动识别与视频标题解析、字体与字间距调节）；评论区与用户主页 IP 属地显示；阿瓦隆吞评检测；简介 sm 号跳转修复。
 // @author       ShiauPa46
 // @license      MIT
 // @homepageURL  https://github.com/ShiauPa46/BiliWebEnhance
@@ -26,6 +26,8 @@
 // @connect      api.bilibili.com
 // @connect      app.bilibili.com
 // @connect      passport.bilibili.com
+// @connect      b23.tv
+// @connect      www.bilibili.com
 // @run-at       document-start
 // @noframes
 // ==/UserScript==
@@ -33,7 +35,7 @@
 (function () {
   'use strict';
 
-  const VER = '1.1.0';
+  const VER = '1.1.1';
   const PW = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
   const LOG_PREFIX = '[BiliWebEnhance]';
 
@@ -130,6 +132,42 @@
     if (keepPrefix) return str;
     return str.replace(/^IP属地[:：]\s*/, '').trim();
   }
+
+  function fixAcgTvUrl(url) {
+    if (!url) return url;
+    const s = String(url).trim();
+    const mNico = s.match(/^(?:https?:)?\/\/(?:www\.)?acg\.tv\/((?:sm|nm|so)\d+)(.*)$/i);
+    if (mNico) return `https://www.nicovideo.jp/watch/${mNico[1].toLowerCase()}${mNico[2] || ''}`;
+    const mAv = s.match(/^(?:https?:)?\/\/(?:www\.)?acg\.tv\/(av\d+)(.*)$/i);
+    if (mAv) return `https://www.bilibili.com/video/${mAv[1].toLowerCase()}${mAv[2] || ''}`;
+    return s;
+  }
+
+  function trimUrlTrailing(rawUrl) {
+    let url = String(rawUrl || '');
+    let trail = '';
+    while (url.length > 0) {
+      const ch = url[url.length - 1];
+      if (/[.,;:!?'"`~>\]}，。；：！？）】》」』、]/.test(ch)) {
+        trail = ch + trail;
+        url = url.slice(0, -1);
+      } else if (ch === ')') {
+        const opens = (url.match(/\(/g) || []).length;
+        const closes = (url.match(/\)/g) || []).length;
+        if (closes > opens) {
+          trail = ch + trail;
+          url = url.slice(0, -1);
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    return { url, trail };
+  }
+
+  const VIDEO_LINK_ICON = '<svg class="tl-vicon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.2" y="2.6" width="13.6" height="10.8" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M6.6 5.6L10.8 8L6.6 10.4Z" fill="currentColor"/></svg>';
 
   function isDarkTheme() {
     try {
@@ -710,7 +748,7 @@
       } catch (_) {}
     }
 
-    function patchClass(ctor) {
+    function patchActionButtons(ctor) {
       if (!ctor || !ctor.prototype || ctor.prototype.__bweIpPatched) return ctor;
       ctor.prototype.__bweIpPatched = true;
       const origUpdate = ctor.prototype.update;
@@ -724,23 +762,57 @@
       return ctor;
     }
 
+    function scheduleSyncNative() {
+      Promise.resolve().then(() => {
+        try {
+          if (typeof CommentTree !== 'undefined' && typeof CommentTree.syncNativeVisibility === 'function') {
+            CommentTree.syncNativeVisibility();
+          }
+        } catch (_) {}
+      });
+    }
+
+    function patchNativeCommentShell(ctor) {
+      if (!ctor || !ctor.prototype || ctor.prototype.__bweShellPatched) return ctor;
+      ctor.prototype.__bweShellPatched = true;
+      for (const fnName of ['update', 'connectedCallback']) {
+        const orig = ctor.prototype[fnName];
+        if (typeof orig === 'function') {
+          ctor.prototype[fnName] = function (...args) {
+            const ret = orig.apply(this, args);
+            scheduleSyncNative();
+            return ret;
+          };
+        }
+      }
+      return ctor;
+    }
+
     try {
       const ce = PW.customElements;
       if (!ce) return;
-      const existing = ce.get('bili-comment-action-buttons-renderer');
-      if (existing) {
-        patchClass(existing);
-      } else if (typeof ce.define === 'function') {
+      const tryPatchExisting = (tag, patcher) => {
+        const existing = ce.get(tag);
+        if (existing) patcher(existing);
+      };
+      tryPatchExisting('bili-comment-action-buttons-renderer', patchActionButtons);
+      tryPatchExisting('bili-comments-header-renderer', patchNativeCommentShell);
+      tryPatchExisting('bili-comments', patchNativeCommentShell);
+
+      if (typeof ce.define === 'function' && !ce.define.__bweHooked) {
         const origDefine = ce.define.bind(ce);
-        ce.define = function (name, ctor, options) {
-          if (name === 'bili-comment-action-buttons-renderer' && typeof ctor === 'function') {
-            patchClass(ctor);
+        const wrappedDefine = function (name, ctor, options) {
+          if (typeof ctor === 'function') {
+            if (name === 'bili-comment-action-buttons-renderer') patchActionButtons(ctor);
+            else if (name === 'bili-comments-header-renderer' || name === 'bili-comments') patchNativeCommentShell(ctor);
           }
           return origDefine(name, ctor, options);
         };
+        wrappedDefine.__bweHooked = true;
+        ce.define = wrappedDefine;
       }
     } catch (e) {
-      log('Native comment IP hook failed', e);
+      log('Native comment hook failed', e);
     }
   })();
 
@@ -1244,6 +1316,18 @@ html[data-bwe-font="bili"] #bwe-tl-root textarea {
 #bwe-tl-root a { color: inherit; text-decoration: none; }
 #bwe-tl-root a.tl-at, #bwe-tl-root a.tl-seek { color: var(--tl-blue); cursor: pointer; }
 #bwe-tl-root a.tl-at:hover, #bwe-tl-root a.tl-seek:hover { text-decoration: underline; }
+#bwe-tl-root a.tl-vlink, a.bwe-desc-link.tl-vlink {
+  display: inline; color: var(--tl-blue, #008ac5); cursor: pointer;
+}
+#bwe-tl-root a.tl-url { word-break: break-all; }
+.tl-vicon {
+  display: inline-block; width: 15px; height: 15px; vertical-align: -2.5px;
+  margin-right: 3px; color: var(--tl-blue, #008ac5);
+}
+a.bwe-desc-link {
+  color: #008ac5; text-decoration: none; cursor: pointer; word-break: break-all;
+}
+a.bwe-desc-link:hover { color: #00aeec; text-decoration: underline; }
 
 .tl-head {
   display: flex; align-items: center; gap: 16px;
@@ -1525,8 +1609,14 @@ dialog.bwe-modal.bwe-dark .bwe-modal-hd { border-bottom-color: #33373c; }
 .bwe-modal-bd { padding: 16px; }
 .bwe-qr-wrap { display: flex; justify-content: center; margin: 6px 0 12px; min-height: 220px; align-items: center; }
 .bwe-qr-wrap canvas { border-radius: 8px; border: 1px solid #e3e5e7; }
-.bwe-qr-status { text-align: center; font-size: 13px; color: #61666d; margin: 0 0 12px; }
+.bwe-qr-status { text-align: center; font-size: 13px; color: #61666d; margin: 0 0 10px; }
 dialog.bwe-modal.bwe-dark .bwe-qr-status { color: #a2a7ae; }
+.bwe-qr-note {
+  margin: 0 0 12px; padding: 8px 10px; border-radius: 8px;
+  background: rgba(0, 174, 236, .08); color: #61666d;
+  font-size: 12px; line-height: 1.55; text-align: center;
+}
+dialog.bwe-modal.bwe-dark .bwe-qr-note { background: rgba(0, 174, 236, .14); color: #b4b9c0; }
 .bwe-modal-btn {
   display: block; width: 100%; padding: 8px 14px; border: 0; border-radius: 8px;
   background: #00aeec; color: #fff; font-size: 13.5px; cursor: pointer;
@@ -1604,6 +1694,189 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     if (initRecommendOpen) document.documentElement.classList.add('bwe-recommend-open');
   }
   injectStyleTag('bwe-global-style', GLOBAL_CSS);
+
+  /* ==========================================================================
+   * 5.5 链接解析器（BV / av / b23.tv 视频标题解析，带缓存与并发限制）
+   * ========================================================================== */
+  const VideoLinkResolver = (function () {
+    const cache = new Map();
+    let active = 0;
+    const queue = [];
+
+    function schedule(fn) {
+      return new Promise((res, rej) => {
+        queue.push({ fn, res, rej });
+        pump();
+      });
+    }
+    function pump() {
+      while (active < 3 && queue.length) {
+        const t = queue.shift();
+        active++;
+        Promise.resolve().then(t.fn).then(t.res, t.rej).finally(() => {
+          active--;
+          pump();
+        });
+      }
+    }
+
+    function cleanBiliUrl(rawUrl) {
+      try {
+        const u = new URL(rawUrl);
+        if (u.hostname.endsWith('bilibili.com')) {
+          ['spm_id_from', 'vd_source', 'buvid', 'is_story_h5', 'mid', 'share_source',
+            'share_medium', 'share_plat', 'share_session_id', 'share_tag', 'share_times',
+            'timestamp', 'unique_k', 'up_id', 'from_spmid', 'bbid', 'ts'].forEach((k) => u.searchParams.delete(k));
+        }
+        return u.toString();
+      } catch (_) {
+        return rawUrl;
+      }
+    }
+
+    function resolveBvid(bvid) {
+      const key = 'bv:' + bvid;
+      if (cache.has(key)) return cache.get(key);
+      const p = schedule(async () => {
+        const d = await biliApi('GET', '/x/web-interface/view', { bvid });
+        if (d && d.title) {
+          return { title: String(d.title).trim(), href: 'https://www.bilibili.com/video/' + bvid };
+        }
+        return null;
+      }).catch(() => null);
+      cache.set(key, p);
+      return p;
+    }
+
+    function resolveAid(aid) {
+      const key = 'av:' + aid;
+      if (cache.has(key)) return cache.get(key);
+      const p = schedule(async () => {
+        const d = await biliApi('GET', '/x/web-interface/view', { aid });
+        if (d && d.title) {
+          return { title: String(d.title).trim(), href: 'https://www.bilibili.com/video/' + (d.bvid || ('av' + aid)) };
+        }
+        return null;
+      }).catch(() => null);
+      cache.set(key, p);
+      return p;
+    }
+
+    function resolveBangumi(kind, id) {
+      const key = 'pgc:' + kind + id;
+      if (cache.has(key)) return cache.get(key);
+      const p = schedule(async () => {
+        const q = kind === 'ep' ? { ep_id: id } : { season_id: id };
+        const res = await gmRequest({
+          method: 'GET',
+          url: 'https://api.bilibili.com/pgc/view/web/season?' + new URLSearchParams(q).toString(),
+          withCredentials: true,
+          headers: { Referer: 'https://www.bilibili.com/' },
+        });
+        const j = JSON.parse(res.responseText);
+        const data = j && (j.result || j.data);
+        if (!data) return null;
+        let title = data.season_title || data.title || '';
+        if (kind === 'ep' && Array.isArray(data.episodes)) {
+          const ep = data.episodes.find((x) => String(x.id || x.ep_id) === String(id));
+          if (ep) {
+            const epName = ep.share_copy || ep.long_title || ep.title || '';
+            if (epName) title = epName.includes(title) ? epName : (title ? `${title} ${epName}` : epName);
+          }
+        }
+        if (title) return { title: String(title).trim(), href: `https://www.bilibili.com/bangumi/play/${kind}${id}` };
+        return null;
+      }).catch(() => null);
+      cache.set(key, p);
+      return p;
+    }
+
+    function extractTargetFromUrl(u) {
+      const s = String(u || '');
+      const mBv = s.match(/\/video\/(BV[0-9A-Za-z]{10})/i) || s.match(/^https?:\/\/b23\.tv\/(BV[0-9A-Za-z]{10})/i);
+      if (mBv) return { kind: 'bv', id: mBv[1] };
+      const mAv = s.match(/\/video\/av(\d+)/i) || s.match(/^https?:\/\/b23\.tv\/av(\d+)/i);
+      if (mAv) return { kind: 'av', id: mAv[1] };
+      const mPgc = s.match(/\/bangumi\/play\/(ep|ss)(\d+)/i) || s.match(/^https?:\/\/b23\.tv\/(ep|ss)(\d+)/i);
+      if (mPgc) return { kind: mPgc[1].toLowerCase(), id: mPgc[2] };
+      return null;
+    }
+
+    function resolveB23(rawUrl) {
+      const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl;
+      const direct = extractTargetFromUrl(url);
+      if (direct) {
+        if (direct.kind === 'bv') return resolveBvid(direct.id);
+        if (direct.kind === 'av') return resolveAid(direct.id);
+        return resolveBangumi(direct.kind, direct.id);
+      }
+      const key = 'b23:' + url;
+      if (cache.has(key)) return cache.get(key);
+      const p = schedule(async () => {
+        let finalUrl = '';
+        for (const method of ['HEAD', 'GET']) {
+          try {
+            const r = await gmRequest({ method, url, anonymous: true, timeout: 10000 });
+            if (r.finalUrl && !/^https?:\/\/b23\.tv\//i.test(r.finalUrl)) {
+              finalUrl = r.finalUrl;
+              break;
+            }
+            const locMatch = String(r.responseHeaders || '').match(/^location:\s*(\S+)/im);
+            if (locMatch && locMatch[1]) {
+              finalUrl = locMatch[1];
+              break;
+            }
+          } catch (_) {}
+        }
+        if (!finalUrl) return null;
+        const clean = cleanBiliUrl(finalUrl);
+        const target = extractTargetFromUrl(clean);
+        if (target) {
+          let info = null;
+          if (target.kind === 'bv') info = await resolveBvid(target.id);
+          else if (target.kind === 'av') info = await resolveAid(target.id);
+          else info = await resolveBangumi(target.kind, target.id);
+          if (info && info.title) return { title: info.title, href: clean };
+        }
+        return { title: null, href: clean };
+      }).catch(() => null);
+      cache.set(key, p);
+      return p;
+    }
+
+    function hydrateLinks(rootNode, onUpdated) {
+      if (!rootNode || !rootNode.querySelectorAll) return;
+      const anchors = rootNode.querySelectorAll('a[data-bwe-bv], a[data-bwe-av], a[data-bwe-b23]');
+      anchors.forEach((a) => {
+        if (a.dataset.bweHydrated === '1') return;
+        a.dataset.bweHydrated = '1';
+        let prom = null;
+        if (a.dataset.bweBv) prom = resolveBvid(a.dataset.bweBv);
+        else if (a.dataset.bweAv) prom = resolveAid(a.dataset.bweAv);
+        else if (a.dataset.bweB23) prom = resolveB23(a.dataset.bweB23);
+        if (!prom) return;
+        prom.then((info) => {
+          if (!info || !a.isConnected) return;
+          let changed = false;
+          if (info.href && a.dataset.bweB23) {
+            a.href = info.href;
+          }
+          if (info.title) {
+            const span = a.querySelector('.tl-vtitle');
+            if (span) {
+              if (span.textContent !== info.title) { span.textContent = info.title; changed = true; }
+            } else if (a.textContent !== info.title) {
+              a.textContent = info.title;
+              changed = true;
+            }
+          }
+          if (changed && typeof onUpdated === 'function') onUpdated();
+        }).catch(() => {});
+      });
+    }
+
+    return { resolveBvid, resolveAid, resolveB23, hydrateLinks };
+  })();
 
   /* ==========================================================================
    * 6. 评论树 · 时间轴模块 (整合 607651，原位挂载，完整折叠/展开 + WBI 防风控)
@@ -1848,14 +2121,24 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       return false;
     }
 
-    function applyNativeShadowStyle(hideList) {
-      applyCommentFont();
-      if (!nativeEl || !nativeEl.shadowRoot) return;
-      const sr = nativeEl.shadowRoot;
+    function applyStyleToNativeEl(elBc, hideList, canHideHeaderBar) {
+      if (!elBc || !elBc.shadowRoot) return;
+      const sr = elBc.shadowRoot;
       const styleId = 'bwe-hide-native-list';
-      let st = sr.getElementById(styleId);
-      const canHideHeaderBar = hideList && headHost && headHost.isConnected && !headHost.classList.contains('tl-hidden');
 
+      // 监听 bili-comments shadowRoot 内部异步挂载 bili-comments-header-renderer
+      if (!elBc.__bweShadowObs && typeof MutationObserver !== 'undefined') {
+        try {
+          elBc.__bweShadowObs = new MutationObserver(() => {
+            if (mounted && State.view === 'tree') {
+              applyStyleToNativeEl(elBc, true, !!(headHost && headHost.isConnected && !headHost.classList.contains('tl-hidden')));
+            }
+          });
+          elBc.__bweShadowObs.observe(sr, { childList: true });
+        } catch (_) {}
+      }
+
+      let st = sr.getElementById(styleId);
       if (hideList) {
         if (!st) {
           st = document.createElement('style');
@@ -1870,7 +2153,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
             const safeHide = [];
             for (const sel of ['#navbar', '#top-reply']) {
               const part = hdr.shadowRoot.querySelector(sel);
-              if (part && !hasEditorDeep(part)) safeHide.push(sel);
+              // 即使 #navbar 尚未完成 Lit 首次渲染，也先写入隐藏规则，避免出现双层标题
+              if (!part || !hasEditorDeep(part)) safeHide.push(sel);
             }
             if (safeHide.length) {
               const css = safeHide.join(', ') + ' { display: none !important; } #commentbox { margin-bottom: 10px !important; }';
@@ -1893,6 +2177,25 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           if (hst) hst.remove();
         }
       }
+    }
+
+    function applyNativeShadowStyle(hideList) {
+      applyCommentFont();
+      const allNative = document.querySelectorAll('bili-comments');
+      if (allNative.length && (!nativeEl || !nativeEl.isConnected)) {
+        nativeEl = allNative[0];
+      }
+      const canHideHeaderBar = hideList && !!(headHost && headHost.isConnected && !headHost.classList.contains('tl-hidden'));
+      allNative.forEach((bc) => applyStyleToNativeEl(bc, hideList, canHideHeaderBar));
+      if (nativeEl && nativeEl.shadowRoot && !Array.from(allNative).includes(nativeEl)) {
+        applyStyleToNativeEl(nativeEl, hideList, canHideHeaderBar);
+      }
+    }
+
+    function syncNativeVisibility() {
+      if (!mounted) return;
+      ensureAnchorsOrder();
+      applyNativeShadowStyle(State.view === 'tree');
     }
 
     function applyView() {
@@ -1950,11 +2253,17 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       show();
     }
 
+    function makeVideoLinkHtml(href, label, tip, dataAttr) {
+      const extra = dataAttr ? ' ' + dataAttr : '';
+      return `<a class="tl-at tl-vlink" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(tip || href)}"${extra}>${VIDEO_LINK_ICON}<span class="tl-vtitle">${esc(label)}</span></a>`;
+    }
+
     function renderContentHtml(reply) {
       const content = reply.content || {};
       let raw = unent(content.message || '');
       const emotes = content.emote || {};
       const members = content.members || [];
+      const jumpUrl = content.jump_url || {};
       const memberMap = {};
       members.forEach((m) => { if (m && m.uname) memberMap[m.uname] = m.mid; });
 
@@ -1965,6 +2274,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         return id;
       };
 
+      // 1) 表情
       const emoteKeys = Object.keys(emotes);
       if (emoteKeys.length) {
         emoteKeys.sort((a, b) => b.length - a.length);
@@ -1976,6 +2286,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         });
       }
 
+      // 2) @用户
       Object.keys(memberMap).sort((a, b) => b.length - a.length).forEach((uname) => {
         const mid = memberMap[uname];
         raw = raw.split('@' + uname).join(
@@ -1983,6 +2294,85 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         );
       });
 
+      // 3) 接口返回的 jump_url（跳过搜索词条，优先展示原生已解析的视频/专栏标题）
+      const jumpKeys = Object.keys(jumpUrl).sort((a, b) => b.length - a.length);
+      jumpKeys.forEach((key) => {
+        if (!key || !raw.includes(key)) return;
+        const info = jumpUrl[key];
+        if (!info || (info.extra && info.extra.is_word_search)) return;
+        let href = String(info.pc_url || info.url || '').trim();
+        if (href.startsWith('//')) href = 'https:' + href;
+        if (!href) {
+          if (/^https?:\/\//i.test(key)) href = key;
+          else if (/^BV[0-9A-Za-z]{10}$/.test(key)) href = 'https://www.bilibili.com/video/' + key;
+          else if (/^av\d+$/i.test(key)) href = 'https://www.bilibili.com/video/' + key.toLowerCase();
+          else if (/^b23\.tv\/[0-9A-Za-z]+/i.test(key)) href = 'https://' + key;
+        }
+        href = fixAcgTvUrl(href);
+        if (!/^https?:\/\//i.test(href)) return;
+
+        const mBv = href.match(/\/video\/(BV[0-9A-Za-z]{10})/i) || key.match(/^(BV[0-9A-Za-z]{10})$/);
+        const mAv = href.match(/\/video\/av(\d+)/i) || key.match(/^av(\d+)$/i);
+        const mB23 = href.match(/^https?:\/\/b23\.tv\/[0-9A-Za-z]+/i) || key.match(/^(?:https?:\/\/)?b23\.tv\/[0-9A-Za-z]+/i);
+        const title = String(info.title || '').trim();
+        const isRawLabel = !title || title === key || /^(?:https?:\/\/)?(?:www\.)?(?:b23\.tv\/|bilibili\.com\/video\/)/i.test(title) || /^(?:BV[0-9A-Za-z]{10}|av\d+)$/i.test(title);
+
+        let html;
+        if (mBv || mAv || mB23) {
+          let dataAttr = '';
+          if (isRawLabel) {
+            if (mBv) dataAttr = `data-bwe-bv="${esc(mBv[1])}"`;
+            else if (mAv) dataAttr = `data-bwe-av="${esc(mAv[1])}"`;
+            else if (mB23) dataAttr = `data-bwe-b23="${esc(/^https?:\/\//i.test(mB23[0]) ? mB23[0] : 'https://' + mB23[0])}"`;
+          }
+          html = makeVideoLinkHtml(href, title || key, key, dataAttr);
+        } else {
+          html = `<a class="tl-at tl-url" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(key)}">${esc(title || key)}</a>`;
+        }
+        raw = raw.split(key).join(putTok(html));
+      });
+
+      // 4) 自动识别完整超链接（含 bilibili 视频链接、b23.tv 短链、acg.tv/sm 修复与任意 http/https 链接）
+      raw = raw.replace(/(https?:\/\/[^\s<>"'\x00\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]+)/gi, (m) => {
+        const { url, trail } = trimUrlTrailing(m);
+        if (!url) return m;
+        const fixed = fixAcgTvUrl(url);
+        const mBv = fixed.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]{10})/i);
+        if (mBv) {
+          return putTok(makeVideoLinkHtml(fixed, mBv[1], url, `data-bwe-bv="${esc(mBv[1])}"`)) + trail;
+        }
+        const mAv = fixed.match(/bilibili\.com\/video\/av(\d+)/i);
+        if (mAv) {
+          return putTok(makeVideoLinkHtml(fixed, 'av' + mAv[1], url, `data-bwe-av="${esc(mAv[1])}"`)) + trail;
+        }
+        if (/^https?:\/\/b23\.tv\/[0-9A-Za-z]+/i.test(fixed)) {
+          return putTok(makeVideoLinkHtml(fixed, fixed, url, `data-bwe-b23="${esc(fixed)}"`)) + trail;
+        }
+        return putTok(`<a class="tl-at tl-url" href="${esc(fixed)}" target="_blank" rel="noopener noreferrer">${esc(fixed)}</a>`) + trail;
+      });
+
+      // 5) 裸写 b23.tv 短链接
+      raw = raw.replace(/(^|[^\w/\x00])(b23\.tv\/[0-9A-Za-z]{4,20})(?=$|[^\w/])/gi, (m, pre, shortUrl) => {
+        const full = 'https://' + shortUrl;
+        return pre + putTok(makeVideoLinkHtml(full, shortUrl, full, `data-bwe-b23="${esc(full)}"`));
+      });
+
+      // 6) 独立 BV 号 / av 号（自动解析为视频标题）
+      raw = raw.replace(/(^|[^\w/\x00])(BV[0-9A-Za-z]{10})(?=$|[^\w])/g, (m, pre, bv) => {
+        return pre + putTok(makeVideoLinkHtml('https://www.bilibili.com/video/' + bv, bv, bv, `data-bwe-bv="${esc(bv)}"`));
+      });
+      raw = raw.replace(/(^|[^\w/\x00])(av\d{2,12})(?=$|[^\w])/gi, (m, pre, av) => {
+        const aid = av.slice(2);
+        return pre + putTok(makeVideoLinkHtml('https://www.bilibili.com/video/' + av.toLowerCase(), av, av, `data-bwe-av="${esc(aid)}"`));
+      });
+
+      // 7) 独立 Niconico sm / nm 号
+      raw = raw.replace(/(^|[^\w/\x00])((?:sm|nm)\d{1,12})(?=$|[^\w])/gi, (m, pre, sm) => {
+        const id = sm.toLowerCase();
+        return pre + putTok(`<a class="tl-at tl-url" href="https://www.nicovideo.jp/watch/${esc(id)}" target="_blank" rel="noopener noreferrer" title="在 Niconico 观看 ${esc(id)}">${esc(sm)}</a>`);
+      });
+
+      // 8) 转义剩余纯文本、高亮回复对象与视频时间戳
       raw = esc(raw).replace(/(回复\s+)(@[^\s:：]+)/g, (m, pre, at) => {
         return `${pre}<span style="color:var(--tl-blue)">${at}</span>`;
       });
@@ -1991,10 +2381,6 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         const parts = ts.split(':').map(Number);
         const secs = parts.length === 3 ? (parts[0] * 3600 + parts[1] * 60 + parts[2]) : (parts[0] * 60 + parts[1]);
         return `${pre}<a class="tl-seek" data-seek="${secs}" title="跳转到 ${ts}">${ts}</a>`;
-      });
-
-      raw = raw.replace(/\b(BV[0-9A-Za-z]{10})\b/g, (m, bv) => {
-        return `<a class="tl-at" href="https://www.bilibili.com/video/${bv}" target="_blank" rel="noopener">${bv}</a>`;
       });
 
       return raw.replace(/\x00T(\d+)\x00/g, (_, idx) => tokens[Number(idx)] || '');
@@ -2473,6 +2859,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         }
       });
       main.appendChild(body);
+      VideoLinkResolver.hydrateLinks(body, schedulePaint);
 
       const pics = (r.content && r.content.pictures) || [];
       if (pics.length) {
@@ -3068,6 +3455,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       setView,
       switchSort,
       schedulePaint,
+      syncNativeVisibility,
       refreshIfMounted,
       prependLocalReply,
     };
@@ -3459,6 +3847,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
           const rb = document.getElementById('bwe-rec-bar');
           const place = findRecBarPlacement();
           if (!rb || !rb.isConnected || (place && !isBarAtPlacement(rb, place))) ensureRecBar();
+          if (CommentTree.State.view === 'tree') CommentTree.syncNativeVisibility();
+          DescEnhancer.scan();
         }, 1800);
       }
     }
@@ -3512,6 +3902,262 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       isCommentsOpen: () => commentsOpen,
       isRecommendOpen: () => recommendOpen,
     };
+  })();
+
+  /* ==========================================================================
+   * 7.5 简介链接增强 & sm 号 acg.tv 跳转 Niconico 修复
+   * ========================================================================== */
+  const DescEnhancer = (function () {
+    let descObs = null;
+    let scanTimer = 0;
+
+    function fixAnchorHref(a) {
+      if (!a || !a.getAttribute) return false;
+      const rawHref = a.getAttribute('href') || a.href || '';
+      if (!/acg\.tv\//i.test(rawHref)) return false;
+      const fixed = fixAcgTvUrl(rawHref);
+      if (fixed && fixed !== rawHref) {
+        a.setAttribute('href', fixed);
+        if (/nicovideo\.jp\/watch\//i.test(fixed)) {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+          if (!a.title) a.title = '在 Niconico 观看';
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function fixAllAcgTvLinks(root) {
+      try {
+        const list = (root || document).querySelectorAll('a[href*="acg.tv/"], a[href*="ACG.TV/"]');
+        list.forEach(fixAnchorHref);
+      } catch (_) {}
+    }
+
+    // 捕获阶段兜底拦截：即使 Vue 重新渲染了旧的 acg.tv 链接，点击/中键点击也直接跳转至 Niconico
+    function installClickFix() {
+      const handler = (e) => {
+        const path = (typeof e.composedPath === 'function' ? e.composedPath() : null) || [];
+        let a = null;
+        for (let i = 0; i < path.length; i++) {
+          const n = path[i];
+          if (n && n.tagName && n.tagName.toLowerCase() === 'a') { a = n; break; }
+        }
+        if (!a && e.target && e.target.closest) a = e.target.closest('a');
+        if (a) fixAnchorHref(a);
+      };
+      document.addEventListener('click', handler, true);
+      document.addEventListener('auxclick', handler, true);
+    }
+
+    function makeDescAnchor(href, label, tip, dataAttr, isVideo) {
+      const a = document.createElement('a');
+      a.className = 'bwe-desc-link' + (isVideo ? ' tl-vlink' : '');
+      a.dataset.bweAl = '1';
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      if (tip) a.title = tip;
+      if (dataAttr) a.setAttribute(dataAttr.name, dataAttr.val);
+      if (isVideo) {
+        a.innerHTML = VIDEO_LINK_ICON + '<span class="tl-vtitle">' + esc(label) + '</span>';
+      } else {
+        a.textContent = label;
+      }
+      return a;
+    }
+
+    // 解析简介中的纯文本链接/BV/b23.tv/sm，保留 Vue 原始 TextNode 不拆离，避免 SPA 切换错位
+    const DESC_TOKEN_RE = /(https?:\/\/[^\s<>"'\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]+)|((?:^|[^\w/])(?:b23\.tv\/[0-9A-Za-z]{4,20}|BV[0-9A-Za-z]{10}|(?:sm|nm)\d{1,12})(?=$|[^\w/]))/gi;
+
+    function linkifyTextNode(tn) {
+      if (!tn || !tn.parentNode) return;
+      const parent = tn.parentNode;
+      if (parent.closest && parent.closest('a, script, style, textarea, input, [data-bwe-al="1"]')) return;
+
+      const text = tn.nodeValue || '';
+      if (tn.__bweLinked && tn.__bweHead === text) return;
+
+      // 若 Vue 更新了该 TextNode（例如 SPA 切换视频），先清理旧的兄弟自动链接节点
+      if (tn.__bweLinked) {
+        let sib = tn.nextSibling;
+        while (sib && sib.nodeType === 1 && sib.dataset && sib.dataset.bweAl === '1') {
+          const next = sib.nextSibling;
+          sib.remove();
+          sib = next;
+        }
+        tn.__bweLinked = false;
+        tn.__bweHead = '';
+      }
+
+      if (!/(?:https?:\/\/|b23\.tv\/|BV[0-9A-Za-z]{10}|(?:sm|nm)\d)/i.test(text)) return;
+
+      DESC_TOKEN_RE.lastIndex = 0;
+      const parts = [];
+      let lastIdx = 0;
+      let m;
+      while ((m = DESC_TOKEN_RE.exec(text)) !== null) {
+        let start = m.index;
+        let full = m[0];
+        let lead = '';
+        if (!m[1] && full.length > 0 && !/^(?:b23\.tv\/|BV|(?:sm|nm)\d)/i.test(full)) {
+          lead = full[0];
+          full = full.slice(1);
+          start += 1;
+        }
+        if (start > lastIdx) parts.push({ type: 'text', val: text.slice(lastIdx, start) });
+
+        let trail = '';
+        let token = full;
+        if (m[1]) {
+          const t = trimUrlTrailing(full);
+          token = t.url;
+          trail = t.trail;
+        }
+
+        if (token) {
+          if (!m[1] && /^bv/i.test(token) && !/^BV[0-9A-Za-z]{10}$/.test(token)) {
+            parts.push({ type: 'text', val: token });
+          } else {
+            parts.push({ type: 'link', val: token });
+          }
+        }
+        if (trail) {
+          parts.push({ type: 'text', val: trail });
+        }
+        lastIdx = m.index + m[0].length;
+      }
+      if (!parts.some((p) => p.type === 'link')) return;
+      if (lastIdx < text.length) parts.push({ type: 'text', val: text.slice(lastIdx) });
+
+      let headText = '';
+      let startIdx = 0;
+      if (parts[0] && parts[0].type === 'text') {
+        headText = parts[0].val;
+        startIdx = 1;
+      }
+      tn.nodeValue = headText;
+      tn.__bweLinked = true;
+      tn.__bweHead = headText;
+
+      const frag = document.createDocumentFragment();
+      for (let i = startIdx; i < parts.length; i++) {
+        const p = parts[i];
+        if (p.type === 'text') {
+          const sp = document.createElement('span');
+          sp.dataset.bweAl = '1';
+          sp.textContent = p.val;
+          frag.appendChild(sp);
+        } else {
+          const v = p.val;
+          if (/^https?:\/\//i.test(v)) {
+            const fixed = fixAcgTvUrl(v);
+            const mBv = fixed.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]{10})/i);
+            const mAv = fixed.match(/bilibili\.com\/video\/av(\d+)/i);
+            if (mBv) {
+              frag.appendChild(makeDescAnchor(fixed, mBv[1], v, { name: 'data-bwe-bv', val: mBv[1] }, true));
+            } else if (mAv) {
+              frag.appendChild(makeDescAnchor(fixed, 'av' + mAv[1], v, { name: 'data-bwe-av', val: mAv[1] }, true));
+            } else if (/^https?:\/\/b23\.tv\/[0-9A-Za-z]+/i.test(fixed)) {
+              frag.appendChild(makeDescAnchor(fixed, fixed, v, { name: 'data-bwe-b23', val: fixed }, true));
+            } else {
+              frag.appendChild(makeDescAnchor(fixed, fixed, fixed, null, false));
+            }
+          } else if (/^b23\.tv\//i.test(v)) {
+            const full = 'https://' + v;
+            frag.appendChild(makeDescAnchor(full, v, full, { name: 'data-bwe-b23', val: full }, true));
+          } else if (/^BV[0-9A-Za-z]{10}$/.test(v)) {
+            frag.appendChild(makeDescAnchor('https://www.bilibili.com/video/' + v, v, v, { name: 'data-bwe-bv', val: v }, true));
+          } else if (/^(?:sm|nm)\d+$/i.test(v)) {
+            const id = v.toLowerCase();
+            frag.appendChild(makeDescAnchor('https://www.nicovideo.jp/watch/' + id, v, '在 Niconico 观看 ' + id, null, false));
+          } else {
+            const sp = document.createElement('span');
+            sp.dataset.bweAl = '1';
+            sp.textContent = v;
+            frag.appendChild(sp);
+          }
+        }
+      }
+      parent.insertBefore(frag, tn.nextSibling);
+    }
+
+    function enhanceDescContainers() {
+      if (!isAppHydrated()) return;
+      const containers = document.querySelectorAll(
+        '#v_desc .desc-info-text, .video-desc-container .desc-info-text, .video-desc-container .basic-desc-info, [class*="mediainfo_mediaDesc"]'
+      );
+      containers.forEach((box) => {
+        fixAllAcgTvLinks(box);
+        // 给简介里已有的 b23.tv / BV 纯号链接补全视频标题（原站已是标题的不改）
+        box.querySelectorAll('a[href]').forEach((a) => {
+          if (a.dataset.bweAl === '1' || a.dataset.bweHydrated === '1') return;
+          const txt = (a.textContent || '').trim();
+          const href = a.href || '';
+          if (/^BV[0-9A-Za-z]{10}$/.test(txt)) {
+            a.dataset.bweBv = txt;
+          } else if (/^https?:\/\/b23\.tv\/[0-9A-Za-z]+/i.test(href) && /b23\.tv\//i.test(txt)) {
+            a.dataset.bweB23 = href;
+          }
+        });
+
+        const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        let n;
+        while ((n = walker.nextNode())) textNodes.push(n);
+        textNodes.forEach(linkifyTextNode);
+        VideoLinkResolver.hydrateLinks(box);
+
+        if (!box.__bweDescObserved && typeof MutationObserver !== 'undefined') {
+          box.__bweDescObserved = true;
+          try {
+            const obs = new MutationObserver(() => scheduleScan());
+            obs.observe(box, { childList: true, subtree: true, characterData: true });
+          } catch (_) {}
+        }
+      });
+    }
+
+    function scan() {
+      fixAllAcgTvLinks(document);
+      enhanceDescContainers();
+    }
+
+    function scheduleScan() {
+      if (scanTimer) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = 0;
+        scan();
+      }, 220);
+    }
+
+    function start() {
+      installClickFix();
+      scan();
+      setTimeout(scan, 1000);
+      setTimeout(scan, 2600);
+      if (!descObs && typeof MutationObserver !== 'undefined' && document.body) {
+        try {
+          descObs = new MutationObserver((muts) => {
+            for (const m of muts) {
+              if (m.addedNodes && m.addedNodes.length) {
+                scheduleScan();
+                break;
+              }
+            }
+          });
+          descObs.observe(document.body, { childList: true, subtree: false });
+        } catch (_) {}
+      }
+    }
+
+    function onNavChanged() {
+      setTimeout(scan, 450);
+      setTimeout(scan, 1500);
+    }
+
+    return { start, scan, onNavChanged };
   })();
 
   /* ==========================================================================
@@ -3665,7 +4311,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         </div>
         <div class="bwe-modal-bd">
           <div class="bwe-qr-wrap" id="bwe-qr-box">正在生成二维码…</div>
-          <p class="bwe-qr-status" id="bwe-qr-status">由于B站网页端主页不返回他人IP，需使用移动端接口授权（凭证仅存本地油猴存储）</p>
+          <p class="bwe-qr-status" id="bwe-qr-status">正在获取二维码…</p>
+          <p class="bwe-qr-note">由于 B 站网页端个人主页不返回他人 IP，需通过 App 扫码获取授权。凭证仅存本地油猴存储，不上传云端。</p>
           <button class="bwe-modal-btn" id="bwe-qr-retry" type="button" style="display:none">重新获取二维码</button>
         </div>
       `;
@@ -3995,6 +4642,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     if (isMediaPlayPageUrl()) {
       PageToggles.start();
     }
+    DescEnhancer.start();
     if (isSpacePageUrl()) {
       SpaceIP.start();
     }
@@ -4009,6 +4657,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       if (isMediaPlayPageUrl()) {
         PageToggles.onNavChanged();
       }
+      DescEnhancer.onNavChanged();
       if (isSpacePageUrl()) {
         SpaceIP.updateSpacePage(false);
       }
