@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站网页增强 · 评论/推荐折叠开关 / 时间轴评论树 / IP属地 / 阿瓦隆检测
 // @namespace    https://github.com/ShiauPa46/BiliWebEnhance
-// @version      1.1.1
+// @version      1.1.2
 // @description  支持视频、番剧、影视页：一键折叠/展开评论区与相关推荐；可折叠时间轴评论树（准确时间、分批展开、表情回复、链接自动识别与视频标题解析、字体与字间距调节）；评论区与用户主页 IP 属地显示；阿瓦隆吞评检测；简介 sm 号跳转修复。
 // @author       ShiauPa46
 // @license      MIT
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  const VER = '1.1.1';
+  const VER = '1.1.2';
   const PW = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
   const LOG_PREFIX = '[BiliWebEnhance]';
 
@@ -1924,6 +1924,10 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     let ro = null;
     let paintRaf = 0;
     let lastAutoScroll = 0;
+    let navToken = 0;
+    let prevOid = null;
+    let oidFromDom = false;
+    const epAidCache = {};
 
     function isAncestor(a, b) {
       let cur = b, guard = 0;
@@ -2007,17 +2011,17 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       return null;
     }
 
-    function readNextDataAid() {
+    function readNextDataAid(targetEpId) {
       try {
         const nd = document.getElementById('__NEXT_DATA__');
         if (nd && nd.textContent) {
           const epMatch = location.pathname.match(/\/play\/ep(\d+)/i);
-          const epId = epMatch ? Number(epMatch[1]) : 0;
+          const epId = targetEpId != null ? Number(targetEpId) : (epMatch ? Number(epMatch[1]) : 0);
           const m = nd.textContent;
           if (epId) {
             const epRe = new RegExp(`"id"\\s*:\\s*${epId}[^}]*?"aid"\\s*:\\s*(\\d+)|"aid"\\s*:\\s*(\\d+)[^}]*?"id"\\s*:\\s*${epId}`);
             const hit = m.match(epRe);
-            if (hit) return Number(hit[1] || hit[2]);
+            return hit ? Number(hit[1] || hit[2]) : 0;
           }
           const aidHit = m.match(/"epInfo"\s*:\s*\{[^}]*"aid"\s*:\s*(\d+)/) ||
             m.match(/"aid"\s*:\s*(\d+)/);
@@ -2028,12 +2032,15 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     }
 
     async function resolveOid() {
-      // 1) 视频页 URL bvid 最可信（SPA 切视频时组件 data-params 可能滞后）
       const pathname = location.pathname;
+      const sp = new URLSearchParams(location.search);
+      oidFromDom = false;
+
+      // 1) 视频页 / 显式查询参数最可信（SPA 切视频时组件 data-params 可能仍停留在上一视频）
+      const oidParam = sp.get('oid');
+      const avMatch = pathname.match(/\/video\/av(\d+)/i);
       const bvidMatch = pathname.match(/\/video\/(BV[0-9A-Za-z]+)/i) ||
         location.search.match(/[?&]bvid=(BV[0-9A-Za-z]+)/i);
-      const avMatch = pathname.match(/\/video\/av(\d+)/i);
-      const oidParam = new URLSearchParams(location.search).get('oid');
 
       if (oidParam && /^\d+$/.test(oidParam)) return Number(oidParam);
       if (avMatch) return Number(avMatch[1]);
@@ -2055,54 +2062,106 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
             return aidCache[bvid];
           }
         } catch (_) {}
+        // 有明确 bvid 时不回退到可能滞后的 DOM data-params，交由轮询重试
+        return null;
       }
 
-      // 2) 直接读取页面 bili-comments[data-params="type,oid"]（兼容视频、番剧、影视、课堂）
-      const domP = readParamsFromDom();
-      if (domP && domP.oid) {
-        State.type = domP.type;
-        return domP.oid;
-      }
-
-      // 3) 番剧 / 影视 / 课堂：从 __INITIAL_STATE__ / __NEXT_DATA__ / season API 获取对应单集 aid
-      if (/^\/(bangumi|cheese)\/play\//.test(pathname)) {
+      // 2) 番剧 / 影视 / 课堂显式分集 URL（epId）：优先于 DOM data-params，避免切集读取到上一集 oid
+      const isMediaSeason = /^\/(bangumi|cheese)\/play\//.test(pathname);
+      if (isMediaSeason) {
         const isCheese = /^\/cheese\/play\//.test(pathname);
         if (isCheese) State.type = 33;
+        else State.type = 1;
         const epMatch = pathname.match(/\/play\/ep(\d+)/i);
         const ssMatch = pathname.match(/\/play\/ss(\d+)/i);
-        const epId = epMatch ? Number(epMatch[1]) : Number(new URLSearchParams(location.search).get('ep_id') || 0);
-        const ssId = ssMatch ? Number(ssMatch[1]) : Number(new URLSearchParams(location.search).get('season_id') || 0);
+        const epId = epMatch ? Number(epMatch[1]) : Number(sp.get('ep_id') || 0);
+        const ssId = ssMatch ? Number(ssMatch[1]) : Number(sp.get('season_id') || 0);
+        const epPrefix = isCheese ? 'cheese:' : 'pgc:';
 
-        const nextAid = readNextDataAid();
-        if (nextAid > 0) return nextAid;
+        const cacheEpisodes = (eps) => {
+          (eps || []).forEach((x) => {
+            if (!x) return;
+            const id = Number(x.id || x.ep_id || 0);
+            if (!id) return;
+            if (x.aid) epAidCache[epPrefix + id] = Number(x.aid);
+            else if (isCheese) epAidCache[epPrefix + id] = id;
+          });
+        };
 
-        if (epId || ssId) {
+        if (epId) {
+          if (epAidCache[epPrefix + epId]) return epAidCache[epPrefix + epId];
+
+          const nextAid = readNextDataAid(epId);
+          if (nextAid > 0) {
+            epAidCache[epPrefix + epId] = nextAid;
+            return nextAid;
+          }
+
           try {
             const apiPath = isCheese ? '/pugv/view/web/season' : '/pgc/view/web/season';
-            const q = epId ? { ep_id: epId } : { season_id: ssId };
             const d = await gmRequest({
               method: 'GET',
-              url: 'https://api.bilibili.com' + apiPath + '?' + new URLSearchParams(q).toString(),
+              url: 'https://api.bilibili.com' + apiPath + '?' + new URLSearchParams({ ep_id: epId }).toString(),
               withCredentials: true,
               headers: { Referer: 'https://www.bilibili.com/' },
             }).then((r) => JSON.parse(r.responseText));
             const res = d && (d.result || d.data);
             const eps = (res && (res.episodes || res.ep_list)) || [];
-            const hit = (epId && eps.find((x) => Number(x.id || x.ep_id) === epId)) || eps[0];
+            cacheEpisodes(eps);
+            if (epAidCache[epPrefix + epId]) return epAidCache[epPrefix + epId];
+            const hit = eps.find((x) => Number(x.id || x.ep_id) === epId);
             if (hit && hit.aid) return Number(hit.aid);
             if (hit && (hit.id || hit.ep_id) && isCheese) return Number(hit.id || hit.ep_id);
           } catch (_) {}
+          // 有明确 epId 时不回退到可能滞后的 DOM data-params 或默认 epInfo，交由轮询重试
+          return null;
         }
-        if (epId) return epId;
+
+        // 3) 仅包含 season_id 的番剧/影视/课堂 URL 或无 bvid 的列表页：仅接受不同于 prevOid 的 DOM data-params
+        const domP = readParamsFromDom();
+        if (domP && domP.oid && (prevOid == null || domP.oid !== prevOid)) {
+          State.type = domP.type;
+          oidFromDom = true;
+          return domP.oid;
+        }
+
+        if (ssId) {
+          try {
+            const apiPath = isCheese ? '/pugv/view/web/season' : '/pgc/view/web/season';
+            const d = await gmRequest({
+              method: 'GET',
+              url: 'https://api.bilibili.com' + apiPath + '?' + new URLSearchParams({ season_id: ssId }).toString(),
+              withCredentials: true,
+              headers: { Referer: 'https://www.bilibili.com/' },
+            }).then((r) => JSON.parse(r.responseText));
+            const res = d && (d.result || d.data);
+            const eps = (res && (res.episodes || res.ep_list)) || [];
+            cacheEpisodes(eps);
+            if (eps[0] && eps[0].aid) return Number(eps[0].aid);
+            if (eps[0] && (eps[0].id || eps[0].ep_id) && isCheese) return Number(eps[0].id || eps[0].ep_id);
+          } catch (_) {}
+        }
+        return null;
       }
 
-      try {
-        const st = PW.__INITIAL_STATE__;
-        const aid = (st && st.videoData && st.videoData.aid) ||
-          (st && st.epInfo && (st.epInfo.aid || st.epInfo.ep_id)) ||
-          (st && st.aid);
-        if (aid) return Number(aid);
-      } catch (_) {}
+      // 3b) 非番剧的列表/合集等无显式 bvid 页面：读取 DOM data-params（跳过上一视频滞留值）
+      const domP = readParamsFromDom();
+      if (domP && domP.oid && (prevOid == null || domP.oid !== prevOid)) {
+        State.type = domP.type;
+        oidFromDom = true;
+        return domP.oid;
+      }
+
+      // 4) 通用兜底（仅首次加载使用）
+      if (prevOid == null) {
+        try {
+          const st = PW.__INITIAL_STATE__;
+          const aid = (st && st.videoData && st.videoData.aid) ||
+            (st && st.epInfo && (st.epInfo.aid || st.epInfo.ep_id)) ||
+            (st && st.aid);
+          if (aid) return Number(aid);
+        } catch (_) {}
+      }
       return null;
     }
 
@@ -2192,8 +2251,21 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       }
     }
 
+    function checkDomOidDrift() {
+      if (!mounted || !oidFromDom || !State.oid) return false;
+      const domP = readParamsFromDom();
+      if (domP && domP.oid && domP.oid !== State.oid && domP.oid !== prevOid) {
+        log('检测到 DOM 评论区 oid 变更:', State.oid, '->', domP.oid);
+        reset();
+        startPolling();
+        return true;
+      }
+      return false;
+    }
+
     function syncNativeVisibility() {
       if (!mounted) return;
+      if (checkDomOidDrift()) return;
       ensureAnchorsOrder();
       applyNativeShadowStyle(State.view === 'tree');
     }
@@ -3186,9 +3258,12 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       moreBusy = true;
       btn.disabled = true;
       btn.textContent = '加载中…';
+      const token = navToken;
+      const oid = State.oid;
       const before = State.roots.length;
       try {
         await loadPage(false, false);
+        if (token !== navToken || oid !== State.oid || !listEl || !listEl.isConnected) return;
         const added = State.roots.length - before;
         if (added <= 0) {
           emptyStreak++;
@@ -3202,10 +3277,12 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         updateCountUI();
         schedulePaint();
       } catch (e) {
-        toast('续页失败：' + e.message, 'error');
+        if (token === navToken && oid === State.oid) toast('续页失败：' + e.message, 'error');
       } finally {
-        moreBusy = false;
-        renderMoreBtn();
+        if (token === navToken && oid === State.oid) {
+          moreBusy = false;
+          renderMoreBtn();
+        }
       }
     }
 
@@ -3226,18 +3303,22 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       if (!document.documentElement.classList.contains('bwe-fullscreen')) schedulePaint();
     }, { passive: true });
 
-    async function renderAll(force) {
+    async function renderAll(force, expectedToken) {
       if (!listEl) return;
+      const token = expectedToken != null ? expectedToken : navToken;
+      const oid = State.oid;
       emptyStreak = 0;
       listEl.innerHTML = '<div class="tl-state">正在加载评论…</div>';
       try {
         await loadPage(true, force);
       } catch (e) {
+        if (token !== navToken || oid !== State.oid || !listEl || !listEl.isConnected) return;
         listEl.innerHTML = `<div class="tl-state">加载失败：${esc(e.message)}　<span class="tl-linkbtn" id="bwe-tl-retry">重试</span></div>`;
         const retry = document.getElementById('bwe-tl-retry');
         if (retry) retry.onclick = () => renderAll(true);
         return;
       }
+      if (token !== navToken || oid !== State.oid || !listEl || !listEl.isConnected) return;
       listEl.innerHTML = '';
       if (!State.roots.length) {
         listEl.innerHTML = '<div class="tl-state">暂无评论</div>';
@@ -3346,6 +3427,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     async function boot() {
       if (!isAppHydrated()) return false;
       if (mounted && rootEl && rootEl.isConnected) {
+        if (checkDomOidDrift()) return false;
         ensureAnchorsOrder();
         applyNativeShadowStyle(State.view === 'tree');
         return true;
@@ -3354,29 +3436,37 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       if (isMediaPlayPageUrl() && getCfg('enableHideControls') && !PageToggles.isCommentsOpen()) {
         return false;
       }
+      const token = navToken;
       booting = true;
       try {
-        if (!State.oid) State.oid = await resolveOid();
+        if (!State.oid) {
+          const resolved = await resolveOid();
+          if (token !== navToken) return false;
+          State.oid = resolved;
+        }
         if (!State.oid) return false;
         if (!mountDom()) return false;
         mounted = true;
         if (State.view === 'tree') {
-          await renderAll(false);
+          await renderAll(false, token);
+          if (token !== navToken) return false;
         }
         setTimeout(() => {
+          if (token !== navToken) return;
           ensureAnchorsOrder();
           applyNativeShadowStyle(State.view === 'tree');
         }, 800);
         setTimeout(() => {
+          if (token !== navToken) return;
           ensureAnchorsOrder();
           applyNativeShadowStyle(State.view === 'tree');
         }, 2200);
         return true;
       } catch (e) {
-        log('CommentTree boot error:', e);
+        if (token === navToken) log('CommentTree boot error:', e);
         return false;
       } finally {
-        booting = false;
+        if (token === navToken) booting = false;
       }
     }
 
@@ -3405,6 +3495,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     }
 
     function reset() {
+      navToken++;
+      if (State.oid) prevOid = State.oid;
       stopPolling();
       applyNativeShadowStyle(false);
       if (ro) { try { ro.disconnect(); } catch (_) {} ro = null; }
@@ -3414,8 +3506,11 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       mounted = false;
       booting = false;
       moreBusy = false;
+      oidFromDom = false;
       State.oid = null;
       State.type = 1;
+      State.upperMid = 0;
+      State.useWbi = true;
       State.roots = [];
       State.next = 0;
       State.nextOffset = '';
@@ -3423,6 +3518,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       State.count = 0;
       State.topRpids.clear();
       State.collapsed.clear();
+      State.likeBusy.clear();
       SortCache = {};
     }
 
@@ -3468,6 +3564,7 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     let commentsOpen = true;
     let recommendOpen = true;
     let mountTimer = null;
+    let navStartTimer = 0;
 
     function initStates() {
       if (getCfg('rememberToggles')) {
@@ -3864,6 +3961,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
     }
 
     function onNavChanged() {
+      clearTimeout(navStartTimer);
+      navStartTimer = 0;
       if (!getCfg('rememberToggles')) {
         commentsOpen = true;
         recommendOpen = true;
@@ -3872,7 +3971,10 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
       scheduleMountBars();
       if (isMediaPlayPageUrl()) {
         if (!getCfg('enableHideControls') || commentsOpen) {
-          setTimeout(() => CommentTree.startPolling(), 700);
+          navStartTimer = setTimeout(() => {
+            navStartTimer = 0;
+            CommentTree.startPolling();
+          }, 300);
         }
       }
     }
@@ -4630,7 +4732,8 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
    * ========================================================================== */
   function pageKey() {
     const sp = new URLSearchParams(location.search);
-    return `${location.hostname}${location.pathname}|p=${sp.get('p') || '0'}|b=${sp.get('bvid') || ''}|o=${sp.get('oid') || ''}|ep=${sp.get('ep_id') || ''}`;
+    const normPath = location.pathname.replace(/\/+$/, '');
+    return `${location.hostname}${normPath}|p=${sp.get('p') || '0'}|b=${sp.get('bvid') || ''}|a=${sp.get('aid') || ''}|o=${sp.get('oid') || ''}|ep=${sp.get('ep_id') || ''}|ss=${sp.get('season_id') || ''}`;
   }
 
   onDomReady(() => {
@@ -4662,6 +4765,22 @@ dialog.bwe-modal.bwe-dark .bwe-set-row select {
         SpaceIP.updateSpacePage(false);
       }
     };
+    try {
+      const hist = PW.history;
+      if (hist && !hist.__bweHistoryHooked) {
+        hist.__bweHistoryHooked = true;
+        for (const method of ['pushState', 'replaceState']) {
+          const orig = hist[method];
+          if (typeof orig === 'function') {
+            hist[method] = function (...args) {
+              const ret = orig.apply(this, args);
+              setTimeout(checkNav, 0);
+              return ret;
+            };
+          }
+        }
+      }
+    } catch (_) {}
     setInterval(checkNav, 600);
     window.addEventListener('popstate', checkNav);
     window.addEventListener('hashchange', checkNav);
